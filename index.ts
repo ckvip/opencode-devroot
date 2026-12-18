@@ -6,7 +6,7 @@
  * - Shell hook: every shell command OpenCode runs gets PATH and package
  *   manager / toolchain environment variables pointing inside the root.
  * - Tools: devroot_status, devroot_install, devroot_remove,
- *   devroot_env_create, devroot_env_run.
+ *   devroot_env_create, devroot_env_run, devroot_opencode_storage.
  *
  * Options (in the plugins entry):
  *   root:          absolute directory used as the single root (default ~/.opencode-devroot)
@@ -18,7 +18,7 @@
 import { Plugin } from "@opencode/plugin"
 import { DevrootRpc } from "./rpc.ts"
 import { createHash } from "node:crypto"
-import { createWriteStream, existsSync, readFileSync } from "node:fs"
+import { createWriteStream, existsSync, lstatSync, readFileSync, readdirSync, readlinkSync } from "node:fs"
 import {
   chmod,
   copyFile,
@@ -869,6 +869,410 @@ async function removeEntry(root: string, args: { kind: string; name: string }) {
   return { content: `Removed ${kind} "${name}" from DevRoot (${dir}).` }
 }
 
+// ---------------------------------------------------------------- OpenCode own storage migration
+
+function opencodeStorageEntries() {
+  const home = os.homedir()
+  const roaming = process.env.APPDATA || path.join(home, "AppData", "Roaming")
+  const local = process.env.LOCALAPPDATA || path.join(home, "AppData", "Local")
+  return [
+    { key: "config", label: "OpenCode 配置与插件 (~/.config/opencode)", original: path.join(home, ".config", "opencode"), subdir: "config" },
+    { key: "data", label: "OpenCode 数据/日志/数据库 (~/.local/share/opencode)", original: path.join(home, ".local", "share", "opencode"), subdir: "data" },
+    { key: "state", label: "OpenCode 状态 (~/.local/state/opencode)", original: path.join(home, ".local", "state", "opencode"), subdir: "state" },
+    { key: "cache", label: "OpenCode 缓存 (~/.cache/opencode)", original: path.join(home, ".cache", "opencode"), subdir: "cache" },
+    { key: "appdata", label: "OpenCode Desktop 用户数据 (%APPDATA%/rune-opencode.stable)", original: path.join(roaming, "rune-opencode.stable"), subdir: "appdata" },
+    { key: "appdata-legacy", label: "旧版 Desktop 数据 (%APPDATA%/ai.opencode.desktop)", original: path.join(roaming, "ai.opencode.desktop"), subdir: "appdata-legacy" },
+    { key: "localappdata", label: "Desktop 本地数据 (%LOCALAPPDATA%/rune-opencode.stable)", original: path.join(local, "rune-opencode.stable"), subdir: "localappdata" },
+    { key: "chromium", label: "Desktop 渲染缓存 (%LOCALAPPDATA%/co.anomaly.opencode)", original: path.join(local, "co.anomaly.opencode"), subdir: "chromium" },
+    { key: "updater", label: "更新缓存 (%LOCALAPPDATA%/@opencodedesktop-updater)", original: path.join(local, "@opencodedesktop-updater"), subdir: "updater" },
+  ]
+}
+
+function linkInfo(p: string) {
+  try {
+    const st = lstatSync(p)
+    if (st.isSymbolicLink()) {
+      let target = ""
+      try {
+        target = readlinkSync(p)
+      } catch {}
+      target = String(target).replace(/^\\\\\?\\/, "")
+      return { exists: true, linked: true, target }
+    }
+    return { exists: true, linked: false, target: "" }
+  } catch {
+    return { exists: false, linked: false, target: "" }
+  }
+}
+
+function dirSizeBytes(p: string): number {
+  let total = 0
+  try {
+    const st = lstatSync(p)
+    if (st.isSymbolicLink()) return 0
+    if (!st.isDirectory()) return st.size
+    for (const ent of readdirSync(p, { withFileTypes: true })) {
+      const child = path.join(p, ent.name)
+      if (ent.isSymbolicLink()) continue
+      if (ent.isDirectory()) total += dirSizeBytes(child)
+      else if (ent.isFile()) {
+        try {
+          total += lstatSync(child).size
+        } catch {}
+      }
+    }
+  } catch {}
+  return total
+}
+
+function fmtMB(bytes: number): string {
+  return `${(bytes / 1048576).toFixed(1)} MB`
+}
+
+function samePath(a: string, b: string): boolean {
+  return path.resolve(a).replace(/[\\/]+$/, "").toLowerCase() === path.resolve(b).replace(/[\\/]+$/, "").toLowerCase()
+}
+
+function opencodeMigrationPaths(root: string) {
+  const dir = path.join(root, "opencode-migrate")
+  return {
+    dir,
+    plan: path.join(dir, "plan.json"),
+    script: path.join(dir, "migrate.ps1"),
+    launch: path.join(dir, "launch.ps1"),
+    log: path.join(dir, "migrate.log"),
+    result: path.join(dir, "plan.json.result.json"),
+    cancel: path.join(dir, "cancel.flag"),
+  }
+}
+
+function buildMigrateScript(): string {
+  return [
+    "param(",
+    "  [Parameter(Mandatory=$true)][string]$PlanPath,",
+    "  [Parameter(Mandatory=$true)][string]$LogPath,",
+    "  [string]$CliPath = '',",
+    "  [string]$Restart = 'true',",
+    "  [int]$TimeoutSeconds = 1800,",
+    "  [switch]$SkipWait",
+    ")",
+    "$ErrorActionPreference = 'Continue'",
+    "function Log([string]$m) {",
+    "  try { Add-Content -LiteralPath $LogPath -Value ('[{0}] {1}' -f (Get-Date -Format 'yyyy-MM-dd HH:mm:ss'), $m) -Encoding UTF8 } catch {}",
+    "}",
+    "try {",
+    "  $plan = Get-Content -LiteralPath $PlanPath -Raw -Encoding UTF8 | ConvertFrom-Json",
+    "} catch { Log ('cannot read plan: ' + $_.Exception.Message); exit 1 }",
+    "$cancelFile = [string]$plan.cancelFile",
+    "try { Set-Content -LiteralPath ($PlanPath + '.pid') -Value $PID -Encoding ASCII } catch {}",
+    "Log ('helper started; target=' + $plan.target)",
+    "if (-not $SkipWait) {",
+    "  $deadline = (Get-Date).AddSeconds($TimeoutSeconds)",
+    "  while ((Get-Date) -lt $deadline) {",
+    "    if ($cancelFile -and (Test-Path -LiteralPath $cancelFile)) { Log 'cancel requested while waiting; exiting'; exit 0 }",
+    "    $apps = Get-Process -Name 'opencode-desktop','OpenCode' -ErrorAction SilentlyContinue",
+    "    if (-not $apps) { break }",
+    "    Start-Sleep -Seconds 2",
+    "  }",
+    "  if (Get-Process -Name 'opencode-desktop','OpenCode' -ErrorAction SilentlyContinue) { Log 'timeout waiting for OpenCode Desktop to exit'; exit 0 }",
+    "  Start-Sleep -Seconds 2",
+    "  if ($CliPath -and (Test-Path -LiteralPath $CliPath)) {",
+    "    try {",
+    "      Log 'stopping background service'",
+    "      $psi = New-Object System.Diagnostics.ProcessStartInfo",
+    "      $psi.FileName = $CliPath",
+    "      $psi.Arguments = 'service stop'",
+    "      $psi.UseShellExecute = $false",
+    "      $psi.CreateNoWindow = $true",
+    "      $p = [System.Diagnostics.Process]::Start($psi)",
+    "      if (-not $p.WaitForExit(15000)) { try { $p.Kill() } catch {} }",
+    "    } catch { Log ('service stop failed: ' + $_.Exception.Message) }",
+    "  }",
+    "  $names = @('opencode-cli','opencode-pty','opencode-desktop','OpenCode')",
+    "  for ($i = 0; $i -lt 15; $i++) {",
+    "    if (-not (Get-Process -Name $names -ErrorAction SilentlyContinue)) { break }",
+    "    Start-Sleep -Seconds 1",
+    "  }",
+    "  Get-Process -Name $names -ErrorAction SilentlyContinue | ForEach-Object {",
+    "    try { Log ('stopping leftover ' + $_.ProcessName + ' pid=' + $_.Id); Stop-Process -Id $_.Id -Force -ErrorAction SilentlyContinue } catch {}",
+    "  }",
+    "  Start-Sleep -Seconds 2",
+    "}",
+    "$ok = 0",
+    "$fail = 0",
+    "foreach ($it in $plan.entries) {",
+    "  $src = [string]$it.original",
+    "  $dst = [string]$it.target",
+    "  Log ('processing ' + $it.key + ': ' + $src + ' -> ' + $dst)",
+    "  try {",
+    "    $srcExists = Test-Path -LiteralPath $src",
+    "    if ($srcExists) {",
+    "      $item = Get-Item -LiteralPath $src -Force",
+    "      $lt = ''",
+    "      try { $lt = [string]$item.LinkType } catch {}",
+    "      if ($lt) {",
+    "        $tgt = @()",
+    "        try { $tgt = @($item.Target | ForEach-Object { [string]$_ }) } catch {}",
+    "        $normTarget = $dst.TrimEnd('\\')",
+    "        $matched = $false",
+    "        foreach ($t in $tgt) { if ($t.TrimEnd('\\') -ieq $normTarget) { $matched = $true } }",
+    "        if ($matched) { Log ('already linked: ' + $src); $ok++; continue }",
+    "        Log ('skip: existing link points elsewhere: ' + $src + ' -> ' + ($tgt -join ',')); $fail++; continue",
+    "      }",
+    "    }",
+    "    $parent = Split-Path -Path $dst -Parent",
+    "    if ($parent -and -not (Test-Path -LiteralPath $parent)) { New-Item -ItemType Directory -Force -Path $parent | Out-Null }",
+    "    if ($srcExists) {",
+    "      Log ('moving data to ' + $dst)",
+    "      & robocopy $src $dst /E /MOVE /R:2 /W:2 /NFL /NDL /NJH /NJS /NP | Out-Null",
+    "      $code = $LASTEXITCODE",
+    "      Log ('robocopy exit code ' + $code)",
+    "      if ($code -ge 8) { throw ('robocopy failed with exit code ' + $code) }",
+    "      if (Test-Path -LiteralPath $src) { Remove-Item -LiteralPath $src -Recurse -Force -ErrorAction SilentlyContinue }",
+    "    }",
+    "    if (-not (Test-Path -LiteralPath $dst)) { New-Item -ItemType Directory -Force -Path $dst | Out-Null }",
+    "    if (Test-Path -LiteralPath $src) { Remove-Item -LiteralPath $src -Recurse -Force -ErrorAction SilentlyContinue }",
+    "    try {",
+    "      New-Item -ItemType Junction -Path $src -Target $dst -ErrorAction Stop | Out-Null",
+    "    } catch {",
+    "      & cmd.exe /c mklink /J $src $dst | Out-Null",
+    "    }",
+    "    $after = Get-Item -LiteralPath $src -Force",
+    "    if (-not $after.LinkType) { throw 'junction was not created' }",
+    "    Log ('linked ' + $src + ' -> ' + $dst)",
+    "    $ok++",
+    "  } catch {",
+    "    Log ('ERROR ' + $it.key + ': ' + $_.Exception.Message)",
+    "    $fail++",
+    "  }",
+    "}",
+    "Log ('migration finished: ok=' + $ok + ' failed=' + $fail)",
+    "$resultPath = $PlanPath + '.result.json'",
+    "try { @{ ok = $ok; failed = $fail; finishedAt = (Get-Date).ToString('o'); target = $plan.target } | ConvertTo-Json | Set-Content -LiteralPath $resultPath -Encoding UTF8 } catch {}",
+    "if ($Restart -eq 'true') {",
+    "  Start-Sleep -Seconds 1",
+    "  $candidates = @((Join-Path $env:LOCALAPPDATA 'Programs\\ai.opencode.desktop\\opencode-desktop.exe'), (Join-Path $env:LOCALAPPDATA 'Programs\\ai.opencode.desktop\\OpenCode.exe'))",
+    "  foreach ($c in $candidates) { if (Test-Path -LiteralPath $c) { try { Log ('restarting ' + $c); Start-Process -FilePath $c | Out-Null; break } catch { Log ('restart failed: ' + $_.Exception.Message) } } }",
+    "}",
+  ].join("\n")
+}
+
+function buildLaunchScript(): string {
+  return [
+    "$script = $args[0]",
+    "$plan = $args[1]",
+    "$log = $args[2]",
+    "$cli = $args[3]",
+    "$restart = $args[4]",
+    "$timeout = $args[5]",
+    "$parts = @('-NoProfile','-ExecutionPolicy','Bypass','-WindowStyle','Hidden','-File', ('\"' + $script + '\"'), '-PlanPath', ('\"' + $plan + '\"'), '-LogPath', ('\"' + $log + '\"'))",
+    "if ($cli) { $parts += @('-CliPath', ('\"' + $cli + '\"')) }",
+    "$parts += @('-Restart', $restart, '-TimeoutSeconds', $timeout)",
+    "$ps = Join-Path $env:SystemRoot 'System32\\WindowsPowerShell\\v1.0\\powershell.exe'",
+    "if (-not (Test-Path -LiteralPath $ps)) { $ps = 'powershell.exe' }",
+    "Start-Process -FilePath $ps -ArgumentList $parts -WindowStyle Hidden | Out-Null",
+  ].join("\n")
+}
+
+async function opencodeStorageAction(
+  root: string,
+  args: { action?: string; target?: string; keys?: string[]; restart?: boolean; timeoutSec?: number },
+) {
+  const action = String(args.action || "status")
+  const entries = opencodeStorageEntries()
+  const targetBase = args.target ? expandRootPath(String(args.target)) : path.join(root, "opencode")
+  const mp = opencodeMigrationPaths(root)
+
+  if (action === "status") {
+    const lines: string[] = []
+    lines.push(`DevRoot OpenCode 自身存储管理`)
+    lines.push(`默认迁移目标: ${path.join(root, "opencode")}`)
+    lines.push(`当前计划目标: ${targetBase}`)
+    lines.push("")
+    let totalReal = 0
+    for (const e of entries) {
+      const info = linkInfo(e.original)
+      const planned = path.join(targetBase, e.subdir)
+      let sizeBytes = 0
+      if (info.exists) {
+        if (info.linked) {
+          sizeBytes = dirSizeBytes(info.target)
+        } else {
+          sizeBytes = dirSizeBytes(e.original)
+          totalReal += sizeBytes
+        }
+      }
+      let state: string
+      if (info.linked) {
+        state = samePath(info.target, planned) ? `已迁移 -> ${info.target}` : `已链接到其它位置 -> ${info.target}`
+      } else if (info.exists) state = "仍在 C 盘（未迁移）"
+      else state = "不存在（尚未创建）"
+      lines.push(`- [${e.key}] ${e.label}`)
+      lines.push(`  原路径: ${e.original}`)
+      lines.push(`  状态: ${state}${info.exists ? `，大小 ${fmtMB(sizeBytes)}` : ""}`)
+    }
+    lines.push("")
+    lines.push(`按现状可释放 C 盘约: ${fmtMB(totalReal)}（迁移后原路径变成 Junction，之后写入都落到目标目录）`)
+    try {
+      if (existsSync(mp.plan)) {
+        const plan = JSON.parse(readFileSync(mp.plan, "utf8"))
+        lines.push("")
+        lines.push(`最近计划: ${plan.createdAt}，目标 ${plan.target}，${plan.entries?.length ?? 0} 项，restart=${plan.restart}`)
+        if (existsSync(mp.result)) {
+          lines.push(`最近结果: ${readFileSync(mp.result, "utf8").trim()}`)
+        }
+        if (existsSync(mp.log)) {
+          const tail = readFileSync(mp.log, "utf8").trim().split(/\r?\n/).slice(-6)
+          lines.push("最近日志:")
+          for (const l of tail) lines.push(`  ${l}`)
+        }
+      }
+    } catch {}
+    lines.push("")
+    lines.push('使用 devroot_opencode_storage 且 action: "migrate" 来安排迁移（会在 OpenCode 退出后自动移动并建立 Junction）。')
+    return lines.join("\n")
+  }
+
+  if (action === "cancel") {
+    await mkdir(mp.dir, { recursive: true })
+    await writeFile(mp.cancel, `cancel ${new Date().toISOString()}\n`, "utf8")
+    return `已写入取消标记 ${mp.cancel}。等待中的迁移脚本会在下一次检查时退出；若迁移已经开始执行则无法中断。`
+  }
+
+  if (action !== "migrate") throw new Error('action must be "status", "migrate", or "cancel"')
+  if (!IS_WIN) throw new Error("OpenCode storage migration is currently implemented for Windows (NTFS junctions) only.")
+
+  const wanted = Array.isArray(args.keys) && args.keys.length ? new Set(args.keys.map(String)) : null
+  const restart = args.restart !== false
+  const timeoutSec = Math.min(Math.max(Number(args.timeoutSec ?? 1800) || 1800, 30), 7200)
+  const items: any[] = []
+  const skipped: string[] = []
+  let totalBytes = 0
+  for (const e of entries) {
+    if (wanted && !wanted.has(e.key)) continue
+    const planned = path.join(targetBase, e.subdir)
+    if (samePath(e.original, planned)) throw new Error(`迁移目标不能与原目录相同: ${e.original}`)
+    if (planned.toLowerCase().startsWith(e.original.toLowerCase() + path.sep) || e.original.toLowerCase().startsWith(planned.toLowerCase() + path.sep)) {
+      throw new Error(`迁移目标不能与原目录互相嵌套: ${e.original} <-> ${planned}`)
+    }
+    const info = linkInfo(e.original)
+    if (info.linked) {
+      if (samePath(info.target, planned)) {
+        skipped.push(`${e.key} (已指向目标)`)
+        continue
+      }
+      throw new Error(`${e.key} 原路径已是链接，指向 ${info.target}，与目标 ${planned} 不一致；请先手动处理该 Junction。`)
+    }
+    if (info.exists) totalBytes += dirSizeBytes(e.original)
+    items.push({ key: e.key, label: e.label, original: e.original, target: planned })
+  }
+  if (!items.length) return `所选目录都已指向 ${targetBase}，无需迁移。`
+
+  await mkdir(mp.dir, { recursive: true })
+  await mkdir(targetBase, { recursive: true })
+
+  // Stop a previously waiting helper (if any) before scheduling a new one.
+  const isAlive = (pid: number) => {
+    try {
+      process.kill(pid, 0)
+      return true
+    } catch (err: any) {
+      return err?.code === "EPERM"
+    }
+  }
+  try {
+    const oldPid = parseInt(readFileSync(`${mp.plan}.pid`, "utf8").trim(), 10)
+    if (oldPid > 0 && isAlive(oldPid)) {
+      await writeFile(mp.cancel, `replace ${new Date().toISOString()}\n`, "utf8")
+      for (let i = 0; i < 20 && isAlive(oldPid); i++) await new Promise((r) => setTimeout(r, 250))
+      if (isAlive(oldPid)) {
+        try {
+          process.kill(oldPid)
+        } catch {}
+        await new Promise((r) => setTimeout(r, 300))
+      }
+    }
+  } catch {}
+
+  const plan = {
+    createdAt: new Date().toISOString(),
+    target: targetBase,
+    restart,
+    timeoutSec,
+    cancelFile: mp.cancel,
+    entries: items,
+  }
+  await rm(mp.cancel, { force: true }).catch(() => {})
+  await rm(`${mp.plan}.pid`, { force: true }).catch(() => {})
+  await rm(mp.result, { force: true }).catch(() => {})
+  await writeFile(mp.plan, JSON.stringify(plan, null, 2) + "\n", "utf8")
+  await writeFile(mp.log, `[${new Date().toISOString()}] plan created: target=${targetBase}, entries=${items.length}\n`, "utf8")
+  await writeFile(mp.script, buildMigrateScript(), "utf8")
+
+  // Launch a short-lived PowerShell that Start-Processes the waiting helper,
+  // so the helper is independent of OpenCode's server process.
+  await writeFile(mp.launch, buildLaunchScript(), "utf8")
+  let launched = false
+  try {
+    const psExe = path.join(process.env.SystemRoot || "C:\\Windows", "System32", "WindowsPowerShell", "v1.0", "powershell.exe")
+    await new Promise<void>((resolve) => {
+      let done = false
+      const finish = () => {
+        if (done) return
+        done = true
+        resolve()
+      }
+      try {
+        const child = spawn(
+          psExe,
+          [
+            "-NoProfile",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-File",
+            mp.launch,
+            mp.script,
+            mp.plan,
+            mp.log,
+            process.execPath || "",
+            restart ? "true" : "false",
+            String(timeoutSec),
+          ],
+          { stdio: "ignore", windowsHide: true },
+        )
+        child.on("error", finish)
+        child.on("exit", finish)
+        const t = setTimeout(finish, 5000)
+        if (t.unref) t.unref()
+      } catch {
+        finish()
+      }
+    })
+    for (let i = 0; i < 32 && !launched; i++) {
+      await new Promise((r) => setTimeout(r, 250))
+      try {
+        launched = readFileSync(mp.log, "utf8").includes("helper started")
+      } catch {}
+    }
+  } catch {}
+  if (!launched) throw new Error(`迁移助手启动失败，请查看 ${mp.log}`)
+
+  const lines: string[] = []
+  lines.push(`已安排 OpenCode 自身存储迁移 → ${targetBase}`)
+  lines.push(`共 ${items.length} 个目录，预计从 C 盘移走约 ${fmtMB(totalBytes)}：`)
+  for (const it of items) {
+    lines.push(`- [${it.key}] ${it.original}`)
+    lines.push(`      -> ${it.target}`)
+  }
+  if (skipped.length) lines.push(`已跳过: ${skipped.join(", ")}`)
+  lines.push("")
+  lines.push(`脚本已启动并在后台等待 OpenCode 退出，然后自动：停止后台服务 → 移动目录 → 在原路径建立 Junction → ${restart ? "重新启动 OpenCode Desktop" : "不自动重启"}。`)
+  lines.push(`日志: ${mp.log}`)
+  lines.push(`计划: ${mp.plan}`)
+  lines.push("现在请完全退出 OpenCode Desktop（关闭所有窗口；迁移会在进程退出后自动开始）。若不想迁移，可调用 action: \"cancel\"。")
+  return lines.join("\n")
+}
+
 // ---------------------------------------------------------------- plugin
 
 export default Plugin.define({
@@ -1079,6 +1483,38 @@ export default Plugin.define({
         execute: async (input, context) => {
           try {
             return await runEnv(currentRoot(), workspace, options, input as any, context)
+          } catch (err) {
+            return fail(err)
+          }
+        },
+      })
+
+      editor.add({
+        name: "opencode_storage",
+        description:
+          "Manage OpenCode's own settings/cache/data directories: status shows every OpenCode user-data directory with size and whether it is already relocated; migrate moves them into a target directory (default <DevRoot>/opencode) and replaces each original path with an NTFS junction, so OpenCode keeps using them while C: drive stops growing; the actual move runs from a background helper after OpenCode exits (it can restart OpenCode automatically); cancel cancels a pending wait. Use this when the user wants to relocate OpenCode's own config/cache/data/logs/settings off the C: drive.",
+        input: {
+          type: "object",
+          properties: {
+            action: { type: "string", enum: ["status", "migrate", "cancel"], description: 'Default "status".' },
+            target: {
+              type: "string",
+              description: 'Destination base directory for migrate (absolute or ~). Defaults to <DevRoot root>/opencode. Each OpenCode directory goes into a subfolder (config, data, state, cache, appdata, chromium, updater, ...).',
+            },
+            keys: {
+              type: "array",
+              items: { type: "string" },
+              description: "Optional subset of directory keys to migrate: config, data, state, cache, appdata, appdata-legacy, localappdata, chromium, updater.",
+            },
+            restart: { type: "boolean", description: "Restart OpenCode Desktop automatically after migration (default true)." },
+            timeoutSec: { type: "integer", minimum: 30, maximum: 7200, description: "How long the background helper waits for OpenCode to exit before giving up (default 1800)." },
+          },
+          additionalProperties: false,
+        },
+        options: { namespace: "devroot", codemode: true },
+        execute: async (input) => {
+          try {
+            return { content: await opencodeStorageAction(currentRoot(), (input || {}) as any) }
           } catch (err) {
             return fail(err)
           }

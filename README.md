@@ -42,6 +42,16 @@ The plugin ships a GUI part (`gui/plugin.toml`, `gui/init.js`) that adds the **D
 
 RPC methods: `getRoot` and `setRoot` (defined in `rpc.ts`).
 
+## Relocate OpenCode's own config / cache / data (`devroot_opencode_storage`)
+
+`devroot_opencode_storage` (Windows) moves OpenCode's own directories off the C: drive into the DevRoot directory (default `<root>/opencode`) and puts NTFS junctions at the original paths, so OpenCode keeps working while future writes go to the new drive.
+
+- `action: "status"`: list every managed directory with its size and whether it is already linked.
+- `action: "migrate"`: schedule the move (options: `target`, `keys`, `restart`, `timeoutSec`). Managed keys: `config`, `data`, `state`, `cache`, `appdata`, `appdata-legacy`, `localappdata`, `chromium`, `updater`.
+- `action: "cancel"`: cancel a scheduled migration that is still waiting.
+
+Because SQLite databases, logs and Electron files are locked while OpenCode runs, the move is done by a background PowerShell helper: it waits for OpenCode Desktop to exit, stops the background service, moves each directory with `robocopy /MOVE`, creates a junction at the old path, and can restart OpenCode Desktop automatically. Progress is written to `<root>/opencode-migrate/migrate.log`.
+
 ## Options (plugins entry in `opencode.json`)
 
 ```jsonc
