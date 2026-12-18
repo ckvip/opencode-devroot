@@ -1,0 +1,58 @@
+# DevRoot (`opencode-devroot`)
+
+OpenCode V2 plugin that keeps software and test environments downloaded/installed by OpenCode inside one directory.
+
+Default root: `~/.opencode-devroot` (configured to `F:\OpenCodeDev` in `~/.config/opencode/opencode.json`).
+
+## Layout
+
+```
+<root>/
+  bin/          launcher shims (on PATH for every OpenCode shell command)
+  tools/        extracted portable software (tools/<name>)
+  envs/         isolated test environments (envs/<name>)
+  cache/        package-manager and build caches
+  downloads/    downloaded archives
+  tmp/          temp working files
+  xdg/          XDG_DATA_HOME / XDG_CACHE_HOME / XDG_STATE_HOME targets
+  registry.json installed tools and environments
+```
+
+## Shell hook
+
+Every shell command executed by OpenCode gets `PATH` prepended with `<root>/bin` plus standard tool bin dirs, and environment variables so installs and caches land under the root: `NPM_CONFIG_PREFIX`, `NPM_CONFIG_CACHE`, `PNPM_HOME`, `YARN_CACHE_FOLDER`, `BUN_INSTALL`, `PIP_CACHE_DIR`, `PIPX_HOME`, `UV_CACHE_DIR`, `UV_TOOL_DIR`, `UV_PYTHON_INSTALL_DIR`, `PYTHONUSERBASE`, `CARGO_HOME`, `RUSTUP_HOME`, `GOPATH`, `GOMODCACHE`, `GOCACHE`, `GOBIN`, `GRADLE_USER_HOME`, `MAVEN_OPTS`, `GEM_HOME`, `COMPOSER_HOME`, `NUGET_PACKAGES`, `DOTNET_CLI_HOME`, `DENO_DIR`, `MISE_DATA_DIR`, `ASDF_DATA_DIR`, `CONDA_ENVS_PATH`, `CONDA_PKGS_DIRS`, `XDG_*`, `TMP/TEMP/TMPDIR`.
+
+## Tools
+
+- `devroot_status` — show root, injected env vars, installed tools and environments.
+- `devroot_install` — download a zip / tar.* archive or single executable into `tools/<name>`, auto-create shims in `bin/`, optional `sha256` verification, record in `registry.json`.
+- `devroot_set_root` — change the DevRoot directory from chat (same effect as the Settings row; works on OpenCode Desktop 2.5.x where the `plugin.toml` Settings GUI is not available yet).
+- `devroot_remove` — remove a tool or test environment.
+- `devroot_env_create` — create a test environment under `envs/<name>` (`plain`, `python`, `node`, `bun`).
+- `devroot_env_run` — run a command inside an environment with venv / `node_modules/.bin` and DevRoot variables applied.
+
+## Desktop setting (Settings › Plugins › DevRoot)
+
+The plugin ships a GUI part (`gui/plugin.toml`, `gui/init.js`) that adds the **DevRoot 目录** setting under Settings › Plugins. The row lets you pick a folder with the native folder picker or type an absolute path, save it, or reset to the default from `opencode.json`.
+
+- Saving writes `settings.json` under `<data>/opencode/devroot/` (`~/.local/share/opencode/devroot/settings.json` on Windows by default) through the `devroot.setRoot` RPC.
+- The setting is read on every shell hook / tool call, so it applies immediately to all projects and existing sessions. Files in the old directory are not moved automatically.
+- Resetting to the default removes that settings file, so the `root` option in `opencode.json` is used again.
+- The GUI part requests the `server-write` capability to call the plugin's RPC; OpenCode Desktop may ask you to enable it.
+
+RPC methods: `getRoot` and `setRoot` (defined in `rpc.ts`).
+
+## Options (plugins entry in `opencode.json`)
+
+```jsonc
+{
+  "package": "./devroot",
+  "options": {
+    "root": "F:\\OpenCodeDev",
+    "redirectTemp": true,        // TMP/TEMP/TMPDIR -> <root>/tmp
+    "xdg": true,                 // XDG_DATA_HOME/XDG_CACHE_HOME/XDG_STATE_HOME -> <root>/xdg/*
+    "injectInstructions": true,  // tell the model about DevRoot in every session
+    "extraEnv": {}               // extra env vars, "${DEVROOT}" expands to root
+  }
+}
+```
