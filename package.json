@@ -1,0 +1,39 @@
+{
+  "name": "opencode-devroot",
+  "version": "0.2.0",
+  "type": "module",
+  "description": "DevRoot: keep software, toolchains, caches and test environments downloaded by OpenCode inside one directory.",
+  "exports": {
+    ".": "./index.ts",
+    "./rpc": "./rpc.ts",
+    "./gui-experimental": "./gui/plugin.toml"
+  },
+  "files": [
+    "index.ts",
+    "rpc.ts",
+    "gui",
+    "README.md",
+    "LICENSE"
+  ],
+  "keywords": [
+    "opencode-plugin",
+    "opencode",
+    "devroot",
+    "toolchain",
+    "environment",
+    "package-manager",
+    "portable"
+  ],
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/ckvip/opencode-devroot.git"
+  },
+  "homepage": "https://github.com/ckvip/opencode-devroot#readme",
+  "bugs": {
+    "url": "https://github.com/ckvip/opencode-devroot/issues"
+  },
+  "engines": {
+    "opencode": ">=2.0.0"
+  }
+}
