@@ -1,6 +1,6 @@
 {
   "name": "opencode-devroot",
-  "version": "0.3.0",
+  "version": "0.3.1",
   "type": "module",
   "description": "DevRoot: keep software, toolchains, caches and test environments downloaded by OpenCode inside one directory.",
   "exports": {
@@ -12,6 +12,7 @@
     "index.ts",
     "rpc.ts",
     "gui",
+    "tools",
     "README.md",
     "LICENSE"
   ],

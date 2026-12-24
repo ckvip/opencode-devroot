@@ -56,6 +56,15 @@ RPC methods: `getRoot`, `setRoot` and `migrateOpenCodeStorage` (defined in `rpc.
 
 Because SQLite databases, logs and Electron files are locked while OpenCode runs, the move is done by a background PowerShell helper: it waits for OpenCode Desktop to exit, stops the background service, moves each directory with `robocopy /MOVE` (temporarily detaching and then recreating any nested junctions so their targets are never traversed), creates a junction at the old path, and can restart OpenCode Desktop automatically. Progress is written to `<root>/opencode-migrate/migrate.log`.
 
+## Standalone GUI migration tool (`tools/OpenCodeMigrate`)
+
+`tools/OpenCodeMigrate/OpenCodeMigrate.exe` is a standalone Windows Forms tool (source: `Program.cs`, docs: `README.md`) for the same 14-directory relocation, plus backup restore:
+
+- Set the **OpenCodeDev** directory (browse or type; stored in `OpenCodeMigrate.ini`), with live preview of `<OpenCodeDev>\opencode` and `<OpenCodeDev>\opencode-backups\backup-*`.
+- **开始搬迁**: closes all OpenCode processes, backs up every managed directory first (`backup-manifest.txt` + `migration.log`, with long-path safe verification), moves data into `<OpenCodeDev>\opencode`, turns the original paths into NTFS junctions (nested junctions reconstructed safely), verifies all links, optionally cleans useless caches/logs, and restarts OpenCode.
+- **恢复备份**: lists backups under `<OpenCodeDev>\opencode-backups` (or browse any backup folder), closes OpenCode, removes junctions, restores the backup to the original C: locations as real directories (moving existing real directories aside as `*.before-restore-<time>`), verifies file counts/bytes, writes `restore-<time>.log`, and restarts OpenCode.
+- Command-line/automation modes: `--headless` and `--headless-restore` (see `tools/OpenCodeMigrate/README.md`).
+
 ## Options (plugins entry in `opencode.json`)
 
 ```jsonc
