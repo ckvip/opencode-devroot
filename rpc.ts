@@ -28,6 +28,26 @@ export const DevrootRpc = Rpc.define({
       },
       output: rootState,
     },
+    migrateOpenCodeStorage: {
+      input: {
+        type: "object",
+        properties: {
+          target: { type: "string" },
+          keys: { type: "array", items: { type: "string" } },
+          restart: { type: "boolean" },
+        },
+        additionalProperties: false,
+      },
+      output: {
+        type: "object",
+        properties: {
+          ok: { type: "boolean" },
+          message: { type: "string" },
+        },
+        required: ["ok", "message"],
+        additionalProperties: false,
+      },
+    },
   },
   events: {},
 })

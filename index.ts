@@ -58,6 +58,11 @@ function resolveRoot(options: Record<string, unknown>, stored?: unknown): string
   return expandRootPath(raw)
 }
 
+function resolveMiseDir(root: string, options: Record<string, unknown>): string {
+  const raw = typeof options.miseDir === "string" && options.miseDir.trim() ? options.miseDir.trim() : path.join(root, "tools", "mise")
+  return expandRootPath(raw)
+}
+
 function normalizeRootInput(raw: unknown): string {
   if (typeof raw !== "string" || !raw.trim()) throw new Error("目录不能为空")
   const text = raw.trim().replace(/^"(.*)"$/, "$1").trim()
@@ -204,8 +209,12 @@ function applyDevrootEnv(
   set("DOTNET_INSTALL_DIR", path.join(l.tools, "dotnet"))
   set("DENO_DIR", path.join(l.cache, "deno"))
   set("DENO_INSTALL", path.join(l.tools, "deno"))
-  set("MISE_DATA_DIR", path.join(l.tools, "mise"))
-  set("MISE_CACHE_DIR", path.join(l.cache, "mise"))
+  const miseDir = resolveMiseDir(root, options)
+  set("MISE_DATA_DIR", miseDir)
+  set("MISE_CACHE_DIR", path.join(miseDir, "cache"))
+  set("MISE_CONFIG_DIR", path.join(miseDir, "config"))
+  set("MISE_STATE_DIR", path.join(miseDir, "state"))
+  set("MISE_AUTO_INSTALL", "1")
   set("ASDF_DATA_DIR", path.join(l.tools, "asdf"))
 
   if (options.xdg !== false) {
@@ -235,7 +244,8 @@ function applyDevrootEnv(
     path.join(bunDir, "bin"),
     path.join(l.tools, "cargo", "bin"),
     path.join(goPath, "bin"),
-    path.join(l.tools, "mise", "shims"),
+    path.join(miseDir, "bin"),
+    path.join(miseDir, "shims"),
     path.join(l.tools, "dotnet"),
     path.join(l.tools, "deno"),
     path.join(l.tools, "deno", "bin"),
@@ -869,6 +879,46 @@ async function removeEntry(root: string, args: { kind: string; name: string }) {
   return { content: `Removed ${kind} "${name}" from DevRoot (${dir}).` }
 }
 
+function miseExecutable(root: string, options: Record<string, unknown>): string {
+  return path.join(resolveMiseDir(root, options), "bin", IS_WIN ? "mise.exe" : "mise")
+}
+
+async function miseAction(
+  root: string,
+  options: Record<string, unknown>,
+  args: { action?: string; specs?: string[] },
+  context?: any,
+) {
+  const action = String(args.action || "status")
+  const miseDir = resolveMiseDir(root, options)
+  const exe = miseExecutable(root, options)
+  if (!existsSync(exe)) throw new Error(`mise not found at ${exe}. Install mise into ${miseDir}/bin first.`)
+  const env: Record<string, string | undefined> = { ...process.env }
+  applyDevrootEnv(env, root, options)
+  if (action === "status") {
+    const ver = await runProcess(exe, ["--version"], { env, timeoutMs: 30000 })
+    const ls = await runProcess(exe, ["ls", "--installed"], { env, timeoutMs: 60000 })
+    const lines = [
+      `miseDir: ${miseDir}`,
+      `mise: ${(ver.stdout || ver.stderr || "").trim() || "(unknown)"}`,
+      "installed tools:",
+      (ls.stdout || ls.stderr || "").trim() || "(none)",
+    ]
+    return lines.join("\n")
+  }
+  if (action === "install") {
+    const specs = (args.specs || []).map((s) => String(s || "").trim()).filter(Boolean)
+    if (!specs.length) throw new Error('specs is required, e.g. ["node@lts", "python@3.12"]')
+    const res = await runProcess(exe, ["use", "-g", ...specs], { env, timeoutMs: 30 * 60_000, signal: context?.signal })
+    const out = [res.stdout.trim(), res.stderr.trim()].filter(Boolean).join("\n")
+    if (res.code !== 0) {
+      throw new Error(`mise use -g ${specs.join(" ")} failed (exit ${res.code})${out ? `: ${out.slice(-2000)}` : ""}`)
+    }
+    return `已通过 mise 安装并启用: ${specs.join(", ")}\n统一目录: ${miseDir}\n${out ? out.slice(-2000) : ""}`.trim()
+  }
+  throw new Error('action must be "status" or "install"')
+}
+
 // ---------------------------------------------------------------- OpenCode own storage migration
 
 function opencodeStorageEntries() {
@@ -885,6 +935,11 @@ function opencodeStorageEntries() {
     { key: "localappdata", label: "Desktop 本地数据 (%LOCALAPPDATA%/rune-opencode.stable)", original: path.join(local, "rune-opencode.stable"), subdir: "localappdata" },
     { key: "chromium", label: "Desktop 渲染缓存 (%LOCALAPPDATA%/co.anomaly.opencode)", original: path.join(local, "co.anomaly.opencode"), subdir: "chromium" },
     { key: "updater", label: "更新缓存 (%LOCALAPPDATA%/@opencodedesktop-updater)", original: path.join(local, "@opencodedesktop-updater"), subdir: "updater" },
+    { key: "home-bun", label: "Bun 安装缓存 (~/.bun)", original: path.join(home, ".bun"), subdir: path.join("home", ".bun") },
+    { key: "home-cache", label: "用户缓存 (~/.cache)", original: path.join(home, ".cache"), subdir: path.join("home", ".cache") },
+    { key: "home-codex", label: "Codex 桌面状态 (~/.codex)", original: path.join(home, ".codex"), subdir: path.join("home", ".codex") },
+    { key: "home-config", label: "用户配置 (~/.config)", original: path.join(home, ".config"), subdir: path.join("home", ".config") },
+    { key: "home-local", label: "用户本地数据 (~/.local)", original: path.join(home, ".local"), subdir: path.join("home", ".local") },
   ]
 }
 
@@ -960,6 +1015,58 @@ function buildMigrateScript(): string {
     "function Log([string]$m) {",
     "  try { Add-Content -LiteralPath $LogPath -Value ('[{0}] {1}' -f (Get-Date -Format 'yyyy-MM-dd HH:mm:ss'), $m) -Encoding UTF8 } catch {}",
     "}",
+    "function Get-ReparsePoints([string]$Root) {",
+    "  $out = @()",
+    "  $stack = New-Object System.Collections.Stack",
+    "  $stack.Push($Root)",
+    "  while ($stack.Count -gt 0) {",
+    "    $d = [string]$stack.Pop()",
+    "    try { $items = Get-ChildItem -LiteralPath $d -Force -ErrorAction Stop } catch { continue }",
+    "    foreach ($it in $items) {",
+    "      $isReparse = $false",
+    "      try { if (($it.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) { $isReparse = $true } } catch {}",
+    "      if ($isReparse) {",
+    "        $target = (($it.Target | ForEach-Object { [string]$_ }) -join '')",
+    "        $out += New-Object psobject -Property @{ Path = [string]$it.FullName; Rel = ([string]$it.FullName).Substring($Root.TrimEnd('\\').Length).TrimStart('\\'); Target = $target; LinkType = [string]$it.LinkType }",
+    "      } elseif ($it.PSIsContainer) { $stack.Push([string]$it.FullName) }",
+    "    }",
+    "  }",
+    "  return $out",
+    "}",
+    "function Remove-ReparseLinks([object[]]$Links) {",
+    "  foreach ($l in $Links) {",
+    "    try { [System.IO.Directory]::Delete([string]$l.Path, $false) } catch { & cmd.exe /c rmdir $($l.Path) | Out-Null }",
+    "    if (Test-Path -LiteralPath $l.Path) { throw ('failed to remove nested link ' + $l.Path) }",
+    "  }",
+    "}",
+    "function Add-ReparseLinks([string]$Root, [object[]]$Links) {",
+    "  foreach ($l in $Links) {",
+    "    $newLink = Join-Path $Root ([string]$l.Rel)",
+    "    $lp = Split-Path -Path $newLink -Parent",
+    "    if ($lp -and -not (Test-Path -LiteralPath $lp)) { New-Item -ItemType Directory -Force -Path $lp | Out-Null }",
+    "    if (Test-Path -LiteralPath $newLink) { [System.IO.Directory]::Delete($newLink, $false) }",
+    "    try { New-Item -ItemType Junction -Path $newLink -Target ([string]$l.Target) -ErrorAction Stop | Out-Null } catch { & cmd.exe /c mklink /J $newLink $($l.Target) | Out-Null }",
+    "    Log ('  recreated nested link ' + $l.Rel + ' -> ' + $l.Target)",
+    "  }",
+    "}",
+    "function Move-Tree([string]$From, [string]$To) {",
+    "  $links = @(Get-ReparsePoints $From)",
+    "  if ($links.Count -gt 0) {",
+    "    foreach ($l in $links) { Log ('  nested link ' + $l.Rel + ' -> ' + $l.Target) }",
+    "    Remove-ReparseLinks $links",
+    "  }",
+    "  $parent = Split-Path -Path $To -Parent",
+    "  if ($parent -and -not (Test-Path -LiteralPath $parent)) { New-Item -ItemType Directory -Force -Path $parent | Out-Null }",
+    "  if (Test-Path -LiteralPath $From) {",
+    "    & robocopy $From $To /E /MOVE /XJ /R:2 /W:2 /NFL /NDL /NJH /NJS /NP | Out-Null",
+    "    $rc = $LASTEXITCODE",
+    "    Log ('robocopy exit code ' + $rc)",
+    "    if ($rc -ge 8) { throw ('robocopy failed with exit code ' + $rc) }",
+    "    if (Test-Path -LiteralPath $From) { Remove-Item -LiteralPath $From -Recurse -Force -ErrorAction SilentlyContinue }",
+    "  }",
+    "  if (-not (Test-Path -LiteralPath $To)) { New-Item -ItemType Directory -Force -Path $To | Out-Null }",
+    "  if ($links.Count -gt 0) { Add-ReparseLinks $To $links }",
+    "}",
     "try {",
     "  $plan = Get-Content -LiteralPath $PlanPath -Raw -Encoding UTF8 | ConvertFrom-Json",
     "} catch { Log ('cannot read plan: ' + $_.Exception.Message); exit 1 }",
@@ -1017,21 +1124,26 @@ function buildMigrateScript(): string {
     "        $matched = $false",
     "        foreach ($t in $tgt) { if ($t.TrimEnd('\\') -ieq $normTarget) { $matched = $true } }",
     "        if ($matched) { Log ('already linked: ' + $src); $ok++; continue }",
-    "        Log ('skip: existing link points elsewhere: ' + $src + ' -> ' + ($tgt -join ',')); $fail++; continue",
+    "        $oldList = @($tgt | Where-Object { $_ })",
+    "        if ($oldList.Count -gt 0) {",
+    "          $old = [string]$oldList[0]",
+    "          Log ('relinking: moving contents from ' + $old + ' to ' + $dst)",
+    "          if (Test-Path -LiteralPath $old) { Move-Tree $old $dst }",
+    "        }",
+    "        try { [System.IO.Directory]::Delete($src, $false) } catch { & cmd.exe /c rmdir $src | Out-Null }",
+    "        if (Test-Path -LiteralPath $src) { throw ('failed to remove old link ' + $src) }",
+    "        if (-not (Test-Path -LiteralPath $dst)) { New-Item -ItemType Directory -Force -Path $dst | Out-Null }",
+    "        try { New-Item -ItemType Junction -Path $src -Target $dst -ErrorAction Stop | Out-Null } catch { & cmd.exe /c mklink /J $src $dst | Out-Null }",
+    "        $afterRelink = Get-Item -LiteralPath $src -Force",
+    "        if (-not $afterRelink.LinkType) { throw 'junction was not created (relink)' }",
+    "        Log ('relinked ' + $src + ' -> ' + $dst)",
+    "        $ok++",
+    "        continue",
     "      }",
     "    }",
-    "    $parent = Split-Path -Path $dst -Parent",
-    "    if ($parent -and -not (Test-Path -LiteralPath $parent)) { New-Item -ItemType Directory -Force -Path $parent | Out-Null }",
-    "    if ($srcExists) {",
-    "      Log ('moving data to ' + $dst)",
-    "      & robocopy $src $dst /E /MOVE /R:2 /W:2 /NFL /NDL /NJH /NJS /NP | Out-Null",
-    "      $code = $LASTEXITCODE",
-    "      Log ('robocopy exit code ' + $code)",
-    "      if ($code -ge 8) { throw ('robocopy failed with exit code ' + $code) }",
-    "      if (Test-Path -LiteralPath $src) { Remove-Item -LiteralPath $src -Recurse -Force -ErrorAction SilentlyContinue }",
-    "    }",
-    "    if (-not (Test-Path -LiteralPath $dst)) { New-Item -ItemType Directory -Force -Path $dst | Out-Null }",
-    "    if (Test-Path -LiteralPath $src) { Remove-Item -LiteralPath $src -Recurse -Force -ErrorAction SilentlyContinue }",
+    "    Log ('moving data to ' + $dst)",
+    "    Move-Tree $src $dst",
+    "    if (Test-Path -LiteralPath $src) { throw ('source still exists after move: ' + $src) }",
     "    try {",
     "      New-Item -ItemType Junction -Path $src -Target $dst -ErrorAction Stop | Out-Null",
     "    } catch {",
@@ -1161,7 +1273,9 @@ async function opencodeStorageAction(
         skipped.push(`${e.key} (已指向目标)`)
         continue
       }
-      throw new Error(`${e.key} 原路径已是链接，指向 ${info.target}，与目标 ${planned} 不一致；请先手动处理该 Junction。`)
+      totalBytes += dirSizeBytes(info.target)
+      items.push({ key: e.key, label: e.label, original: e.original, target: planned, previousTarget: info.target })
+      continue
     }
     if (info.exists) totalBytes += dirSizeBytes(e.original)
     items.push({ key: e.key, label: e.label, original: e.original, target: planned })
@@ -1296,7 +1410,8 @@ export default Plugin.define({
     if (options.injectInstructions !== false) {
       const buildNote = () => {
         const root = currentRoot()
-        return `[DevRoot] Downloaded software and test environments are centralized under ${root}. Shell commands run by OpenCode already have PATH prepended with ${path.join(root, "bin")} and package-manager/toolchain environment variables (NPM_CONFIG_PREFIX, PIP_CACHE_DIR, UV_TOOL_DIR, CARGO_HOME, RUSTUP_HOME, GOPATH, GOCACHE, MISE_DATA_DIR, XDG_*, TEMP/TMP, ...) pointing inside this directory, so global installs and caches stay there. Use devroot_install to download/extract portable tools into tools/<name>, devroot_env_create + devroot_env_run for isolated test environments under envs/<name>, and devroot_status to inspect. Prefer these over installing into system directories or the user profile.`
+        const miseDir = resolveMiseDir(root, options)
+        return `[DevRoot] Downloaded software and test environments are centralized under ${root}. Shell commands run by OpenCode already have PATH prepended with ${path.join(root, "bin")} and package-manager/toolchain environment variables (NPM_CONFIG_PREFIX, PIP_CACHE_DIR, UV_TOOL_DIR, CARGO_HOME, RUSTUP_HOME, GOPATH, GOCACHE, MISE_DATA_DIR/MISE_CONFIG_DIR/MISE_CACHE_DIR, XDG_*, TEMP/TMP, ...) pointing inside this directory, so global installs and caches stay there. Use devroot_install to download/extract portable tools into tools/<name>, devroot_env_create + devroot_env_run for isolated test environments under envs/<name>, and devroot_status to inspect. Prefer these over installing into system directories or the user profile. For development runtimes/toolchains (Node.js, Python, Java, Go, Rust, etc.) mise is installed and configured to keep everything under ${miseDir}: when a task needs one, run "mise use -g <tool>@<version>" (or devroot_mise_install with specs like ["node@lts","python@3.12"]); its shims are on PATH for every OpenCode shell command, or use "mise exec -- <cmd>". Do not download separate runtime installers or install runtimes system-wide; mise data, installs, config and shims stay under ${miseDir}.`
       }
       await ctx.session.hook("context", (event) => {
         event.system.push({ type: "text", text: buildNote() })
@@ -1331,6 +1446,26 @@ export default Plugin.define({
     await ctx.rpc.register(DevrootRpc, {
       getRoot: async () => ({ ok: true, root: currentRoot(), defaultRoot, message: "" }),
       setRoot: async (input) => changeRoot((input as { root?: unknown })?.root),
+      migrateOpenCodeStorage: async (input) => {
+        try {
+          const args = (input || {}) as { target?: string; keys?: string[]; restart?: boolean }
+          const root = currentRoot()
+          const text = await opencodeStorageAction(root, {
+            action: "migrate",
+            target: args.target,
+            keys: args.keys,
+            restart: args.restart !== false,
+          })
+          if (text.includes("无需迁移")) return { ok: true, message: text }
+          const target = args.target ? expandRootPath(args.target) : path.join(root, "opencode")
+          return {
+            ok: true,
+            message: `已安排搬迁 OpenCode 关联目录 → ${target}。请完全退出并重新打开 OpenCode，后台脚本会在退出后自动移动目录、建立 Junction 并重启 OpenCode。日志：${opencodeMigrationPaths(root).log}`,
+          }
+        } catch (err) {
+          return { ok: false, message: message(err) }
+        }
+      },
     })
 
     // 3) Tools.
@@ -1483,6 +1618,46 @@ export default Plugin.define({
         execute: async (input, context) => {
           try {
             return await runEnv(currentRoot(), workspace, options, input as any, context)
+          } catch (err) {
+            return fail(err)
+          }
+        },
+      })
+
+      editor.add({
+        name: "mise_install",
+        description:
+          "Install and activate development runtimes/toolchains through mise into the single miseDir folder (MISE_DATA_DIR/MISE_CONFIG_DIR/MISE_CACHE_DIR/MISE_STATE_DIR). Use this whenever a task needs Node.js, Python, Java, Go, Rust, etc., instead of downloading separate installers or installing runtimes system-wide. After installation the tools are available through mise shims on PATH in every OpenCode shell command.",
+        input: {
+          type: "object",
+          properties: {
+            specs: {
+              type: "array",
+              items: { type: "string" },
+              description: 'mise tool specs, e.g. ["node@lts", "python@3.12", "go@latest"].',
+            },
+          },
+          required: ["specs"],
+          additionalProperties: false,
+        },
+        options: { namespace: "devroot", codemode: true },
+        execute: async (input, context) => {
+          try {
+            return { content: await miseAction(currentRoot(), options, { action: "install", specs: (input as any)?.specs }, context) }
+          } catch (err) {
+            return fail(err)
+          }
+        },
+      })
+
+      editor.add({
+        name: "mise_status",
+        description: "Show the unified miseDir, mise version and installed mise tools.",
+        input: { type: "object", properties: {}, additionalProperties: false },
+        options: { namespace: "devroot", codemode: true },
+        execute: async () => {
+          try {
+            return { content: await miseAction(currentRoot(), options, { action: "status" }) }
           } catch (err) {
             return fail(err)
           }

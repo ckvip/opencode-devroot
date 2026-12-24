@@ -43,6 +43,9 @@ module.exports = plugin.defineWindow((ctx) => {
   let busy = false
   let errorText = ""
   let loaded = false
+  let migrateBusy = false
+  let migrateMessage = ""
+  let migrateOk = null
 
   editor.Changed.Connect(() => changed.Fire())
 
@@ -110,6 +113,36 @@ module.exports = plugin.defineWindow((ctx) => {
     }
   }
 
+  async function migrateOpenCodeStorage() {
+    if (migrateBusy) return
+    migrateBusy = true
+    migrateOk = null
+    migrateMessage = "正在安排搬迁…"
+    changed.Fire()
+    try {
+      const res = await Server.RpcAsync("devroot", "migrateOpenCodeStorage", { restart: true })
+      const data = parsePayload(res)
+      if (res && res.ok && data && data.ok) {
+        const full = (data && data.message) || ""
+        const noop = full.includes("无需迁移")
+        migrateOk = true
+        migrateMessage = noop ? "所选目录已指向目标，无需迁移" : "已安排搬迁：退出 OpenCode 后自动迁移并重启"
+        Toast.Success(noop ? "无需迁移" : "OpenCode 关联目录搬迁已安排", full || "请完全退出并重新打开 OpenCode")
+      } else {
+        migrateOk = false
+        migrateMessage = (data && data.message) || responseError(res, "搬迁安排失败")
+        Toast.Error("OpenCode 关联目录搬迁失败", migrateMessage)
+      }
+    } catch (err) {
+      migrateOk = false
+      migrateMessage = String((err && err.message) || err)
+      Toast.Error("OpenCode 关联目录搬迁失败", migrateMessage)
+    } finally {
+      migrateBusy = false
+      changed.Fire()
+    }
+  }
+
   ctx.AddSetting({
     id: "devroot-directory",
     title: "DevRoot 目录",
@@ -173,6 +206,44 @@ module.exports = plugin.defineWindow((ctx) => {
           rows.push(ui.text(`当前生效：${currentRoot}`, { size: 12, color: "text-weak" }))
         }
         return ui.col({ gap: 6 }, rows.flat())
+      })
+    },
+  })
+
+  ctx.AddSetting({
+    id: "devroot-migrate-opencode",
+    title: "搬迁 OpenCode 关联目录",
+    description: "把 OpenCode 关联目录及 ~/.bun、~/.cache、~/.codex、~/.config、~/.local 搬到 <DevRoot>\\opencode，退出后自动执行并重启。",
+    keywords: "devroot migrate move storage opencode 搬迁 迁移 目录 junction 缓存",
+    render: (view) => {
+      const version = `${changed.Version()}:${editor.Version()}`
+      return view.Memo("devroot-migrate-row", version, () => {
+        const target = currentRoot ? `${currentRoot}\\opencode` : "<DevRoot目录>\\opencode"
+        const controls = [
+          ui.button({
+            key: "migrate",
+            text: migrateBusy ? "搬迁安排中…" : "搬迁",
+            size: "small",
+            variant: "primary",
+            loading: migrateBusy,
+            disabled: migrateBusy || !currentRoot,
+            onPress: view.Handler(() => migrateOpenCodeStorage()),
+          }),
+        ]
+        let status = `目标：${target}`
+        let style = { size: 12, color: "text-weak", w: 380 }
+        if (migrateBusy) {
+          status = "正在安排搬迁…"
+        } else if (migrateOk === true) {
+          status = migrateMessage || "已安排搬迁：退出 OpenCode 后自动迁移并重启"
+        } else if (migrateOk === false) {
+          status = migrateMessage || "搬迁安排失败"
+          style = { size: 12, color: "status-danger", w: 380 }
+        }
+        return ui.col({ gap: 6 }, [
+          ui.row({ gap: 8, align: "center", wrap: true }, controls),
+          ui.text(status, style),
+        ])
       })
     },
   })

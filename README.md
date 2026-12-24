@@ -30,6 +30,9 @@ Every shell command executed by OpenCode gets `PATH` prepended with `<root>/bin`
 - `devroot_remove` — remove a tool or test environment.
 - `devroot_env_create` — create a test environment under `envs/<name>` (`plain`, `python`, `node`, `bun`).
 - `devroot_env_run` — run a command inside an environment with venv / `node_modules/.bin` and DevRoot variables applied.
+- `devroot_mise_install` — install/activate development runtimes (Node.js, Python, Java, Go, Rust, ...) through `mise use -g <specs>` into the unified `miseDir` folder.
+- `devroot_mise_status` — show `miseDir`, mise version and installed mise tools.
+- `devroot_opencode_storage` — move OpenCode's own config/data/cache/appdata directories to `<root>/opencode` via NTFS junctions (the Settings **搬迁** button calls the same migration).
 
 ## Desktop setting (Settings › Plugins › DevRoot)
 
@@ -39,18 +42,19 @@ The plugin ships a GUI part (`gui/plugin.toml`, `gui/init.js`) that adds the **D
 - The setting is read on every shell hook / tool call, so it applies immediately to all projects and existing sessions. Files in the old directory are not moved automatically.
 - Resetting to the default removes that settings file, so the `root` option in `opencode.json` is used again.
 - The GUI part requests the `server-write` capability to call the plugin's RPC; OpenCode Desktop may ask you to enable it.
+- A second row **搬迁 OpenCode 关联目录** has a **搬迁** button. After saving the DevRoot directory, click 搬迁: OpenCode's config/data/state/cache/appdata/chromium/updater directories and the user-home tool folders `~/.bun`, `~/.cache`, `~/.codex`, `~/.config`, `~/.local` are moved to `<DevRoot>/opencode` (`home/<name>` for the home folders) and replaced by junctions. Nested junctions inside those home folders are preserved. The move runs from a background helper after OpenCode exits (it stops the background service, moves, links, and restarts OpenCode); progress is written to `<root>/opencode-migrate/migrate.log`.
 
-RPC methods: `getRoot` and `setRoot` (defined in `rpc.ts`).
+RPC methods: `getRoot`, `setRoot` and `migrateOpenCodeStorage` (defined in `rpc.ts`).
 
 ## Relocate OpenCode's own config / cache / data (`devroot_opencode_storage`)
 
 `devroot_opencode_storage` (Windows) moves OpenCode's own directories off the C: drive into the DevRoot directory (default `<root>/opencode`) and puts NTFS junctions at the original paths, so OpenCode keeps working while future writes go to the new drive.
 
 - `action: "status"`: list every managed directory with its size and whether it is already linked.
-- `action: "migrate"`: schedule the move (options: `target`, `keys`, `restart`, `timeoutSec`). Managed keys: `config`, `data`, `state`, `cache`, `appdata`, `appdata-legacy`, `localappdata`, `chromium`, `updater`.
+- `action: "migrate"`: schedule the move (options: `target`, `keys`, `restart`, `timeoutSec`). Managed keys: `config`, `data`, `state`, `cache`, `appdata`, `appdata-legacy`, `localappdata`, `chromium`, `updater`, `home-bun`, `home-cache`, `home-codex`, `home-config`, `home-local`.
 - `action: "cancel"`: cancel a scheduled migration that is still waiting.
 
-Because SQLite databases, logs and Electron files are locked while OpenCode runs, the move is done by a background PowerShell helper: it waits for OpenCode Desktop to exit, stops the background service, moves each directory with `robocopy /MOVE`, creates a junction at the old path, and can restart OpenCode Desktop automatically. Progress is written to `<root>/opencode-migrate/migrate.log`.
+Because SQLite databases, logs and Electron files are locked while OpenCode runs, the move is done by a background PowerShell helper: it waits for OpenCode Desktop to exit, stops the background service, moves each directory with `robocopy /MOVE` (temporarily detaching and then recreating any nested junctions so their targets are never traversed), creates a junction at the old path, and can restart OpenCode Desktop automatically. Progress is written to `<root>/opencode-migrate/migrate.log`.
 
 ## Options (plugins entry in `opencode.json`)
 
@@ -59,6 +63,7 @@ Because SQLite databases, logs and Electron files are locked while OpenCode runs
   "package": "./devroot",
   "options": {
     "root": "F:\\OpenCodeDev",
+    "miseDir": "F:\\GongZuoMuLu\\miseDir", // unified mise directory (default <root>/tools/mise); MISE_DATA_DIR/MISE_CONFIG_DIR/MISE_CACHE_DIR/MISE_STATE_DIR and shims live here
     "redirectTemp": true,        // TMP/TEMP/TMPDIR -> <root>/tmp
     "xdg": true,                 // XDG_DATA_HOME/XDG_CACHE_HOME/XDG_STATE_HOME -> <root>/xdg/*
     "injectInstructions": true,  // tell the model about DevRoot in every session
